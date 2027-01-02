@@ -5,15 +5,25 @@ module QueryFlow
   module Distributed
     # Classification of the multi-stage execution strategy chosen by `DistributedPlanner`.
     enum DistributedStageKind
+      # Pure scan, filter, and projection pushed to workers with no global shuffle or merge.
       ScanOnly
+      # Two-phase `Partial -> Final` hash aggregation across workers and coordinator/reducers.
       PartialFinalAggregate
+      # Local Top-N (`Sort + Limit`) on each worker followed by global merge-sort and limit.
       TopN
+      # Local deduplication on each worker followed by global `Distinct` on the coordinator.
       Distinct
+      # Small right-side table broadcast to all workers scanning the large left side.
       BroadcastHashJoin
+      # Both join inputs hash-shuffled on join keys across Stage-2 reduce workers.
       PartitionedHashJoin
+      # Local sort on each worker merged via streaming `KWayMergeSortExec` on the coordinator.
       GlobalSort
+      # Local `LIMIT skip + fetch` on each worker followed by global `OFFSET / LIMIT`.
       GlobalLimit
+      # Window functions executed either hash-partitioned on `PARTITION BY` keys or globally.
       DistributedWindow
+      # Distributed `UNION [ALL]`, `INTERSECT [ALL]`, or `EXCEPT [ALL]` across workers.
       DistributedSetOp
     end
 
@@ -143,12 +153,14 @@ module QueryFlow
     class PlaceholderStageTable
       include TableProvider
 
+      # Output Arrow schema expected at the stage boundary.
       getter schema : Arrow::Schema
 
       # Creates a placeholder stage table carrying `schema`.
       def initialize(@schema : Arrow::Schema)
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -169,16 +181,19 @@ module QueryFlow
     class SchemaOnlyTable
       include TableProvider
 
+      # Arrow schema advertised for SQL planning.
       getter schema : Arrow::Schema
 
       # Creates a schema-only table provider with unknown statistics.
       def initialize(@schema : Arrow::Schema)
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns `nil` so cost-based heuristics do not treat this stub as an empty table.
       def statistics : TableStatistics?
         nil
       end
@@ -200,6 +215,7 @@ module QueryFlow
     class BoundExecutionTable
       include TableProvider
 
+      # Output Arrow schema of the wrapped `#exec` operator.
       getter schema : Arrow::Schema
 
       # Pre-built physical execution plan exposed by this table provider.
@@ -210,6 +226,7 @@ module QueryFlow
         @schema = @exec.schema
       end
 
+      # Delegates boundedness to the wrapped `#exec` operator.
       def boundedness : Boundedness
         @exec.boundedness
       end
@@ -397,6 +414,7 @@ module QueryFlow
         end
       end
 
+      # Recursively replaces `STAGE_PLACEHOLDER_NAME` scans in `node` with `bound`.
       private def replace_placeholder(node : LogicalPlan, bound : BoundExecutionTable) : LogicalPlan
         if node.is_a?(Plan::TableScan) && node.table_name == STAGE_PLACEHOLDER_NAME
           return Plan::TableScan.new(STAGE_PLACEHOLDER_NAME, bound, node.projection, node.filters, node.fetch)
@@ -487,12 +505,19 @@ module QueryFlow
         plan(session.sql(sql).build)
       end
 
-      private MASK_AGG      =  1_u8
-      private MASK_LIMIT    =  2_u8
-      private MASK_SORT     =  4_u8
-      private MASK_JOIN     =  8_u8
-      private MASK_SETOP    = 16_u8
-      private MASK_WINDOW   = 32_u8
+      # Bitmask flag indicating a `Plan::Aggregate` exists along the unary spine.
+      private MASK_AGG = 1_u8
+      # Bitmask flag indicating a `Plan::Limit` exists along the unary spine.
+      private MASK_LIMIT = 2_u8
+      # Bitmask flag indicating a `Plan::Sort` exists along the unary spine.
+      private MASK_SORT = 4_u8
+      # Bitmask flag indicating a `Plan::Join` or `Plan::CrossJoin` exists along the spine.
+      private MASK_JOIN = 8_u8
+      # Bitmask flag indicating a `Plan::SetOp` exists along the spine.
+      private MASK_SETOP = 16_u8
+      # Bitmask flag indicating a `Plan::Window` exists along the unary spine.
+      private MASK_WINDOW = 32_u8
+      # Bitmask flag indicating a `Plan::Distinct` exists along the unary spine.
       private MASK_DISTINCT = 64_u8
 
       # Optimizes `logical_plan` and decomposes it into a multi-stage `DistributedPlan`
@@ -774,6 +799,8 @@ module QueryFlow
         )
       end
 
+      # Walks the unary spine of `root` and returns a `MASK_*` bitmask summarizing
+      # which stage-splitting operators are present.
       private def scan_spine_mask(root : LogicalPlan) : UInt8
         mask = 0_u8
         cur : LogicalPlan = root
@@ -1077,6 +1104,7 @@ module QueryFlow
         total_bytes <= @broadcast_threshold_bytes && total_rows <= @broadcast_threshold_rows
       end
 
+      # Returns the lowercase unqualified table name (stripping any `catalog.schema.` prefix).
       private def unqualified_table_name(name : String) : String
         dot = name.rindex('.')
         base = dot ? name[(dot + 1)..] : name
@@ -1090,6 +1118,7 @@ module QueryFlow
         has_upper ? base.downcase : base
       end
 
+      # Collects all leaf `Plan::TableScan` nodes reachable beneath `node` into `out_scans`.
       private def collect_table_scans(node : LogicalPlan, out_scans : Array(Plan::TableScan)) : Nil
         case node
         when Plan::TableScan
@@ -1117,6 +1146,8 @@ module QueryFlow
         end
       end
 
+      # Splits `root` into `{ancestors, pushable_subtree}` at the highest unary node
+      # whose subtree is pushable to workers.
       private def split_pushable_subtree(root : LogicalPlan) : {Array(LogicalPlan), LogicalPlan}
         ancestors = [] of LogicalPlan
         cur = root
@@ -1148,6 +1179,7 @@ module QueryFlow
         end
       end
 
+      # Re-attaches unary `ancestors` (outermost first) on top of `base`.
       private def rebuild_ancestors(ancestors : Array(LogicalPlan), base : LogicalPlan) : LogicalPlan
         cur = base
         ancestors.reverse_each do |anc|
@@ -1168,6 +1200,7 @@ module QueryFlow
         cur
       end
 
+      # Collects all pushed leaf filters and per-table column projections from `node`.
       private def collect_scan_pushdowns(node : LogicalPlan) : {Array(LogicalExpr), Hash(String, Array(Int32)?)}
         filters = [] of LogicalExpr
         projections = {} of String => Array(Int32)?
@@ -1175,6 +1208,7 @@ module QueryFlow
         {filters, projections}
       end
 
+      # Recursively visits `node` to record scan/filter predicates and leaf table projections.
       private def visit_pushdowns(
         node : LogicalPlan,
         filters : Array(LogicalExpr),
