@@ -32,7 +32,9 @@ module QueryFlow
   module Distributed
     # Strategy for assigning cold storage file splits across a `QueryWorker` fleet.
     enum SplitAssignmentStrategy
+      # Maps each file path onto a `Cluster::ConsistentHashRing` for cache-affine placement.
       ConsistentHash
+      # Sorts workers and file paths lexicographically and deals files round-robin for count balance.
       RoundRobin
     end
 
@@ -80,6 +82,7 @@ module QueryFlow
         "grpc://#{@host}:#{@port}"
       end
 
+      # Formats this endpoint as `"<worker_id>@<host>:<port>"`.
       def to_s(io : IO) : Nil
         io << @worker_id << '@' << @host << ':' << @port
       end
@@ -206,28 +209,36 @@ module QueryFlow
     private class SplitBoundTableProvider
       include TableProvider
 
+      # Wrapped `SplitFilterableTable` whose scans are restricted to `#files`.
       getter inner : SplitFilterableTable
+      # Disjoint cold-storage file paths bound to this scan provider.
       getter files : Array(String)
 
+      # Wraps `inner` so every `#scan` call restricts reads strictly to `files`.
       def initialize(@inner : SplitFilterableTable, @files : Array(String))
       end
 
+      # Delegates schema lookup to `#inner`.
       def schema : Arrow::Schema
         @inner.schema
       end
 
+      # Delegates boundedness to `#inner`.
       def boundedness : Boundedness
         @inner.boundedness
       end
 
+      # Delegates table statistics lookup to `#inner`.
       def statistics : TableStatistics?
         @inner.statistics
       end
 
+      # Delegates filter pushdown capability checks to `#inner`.
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         @inner.supports_filter_pushdown(filters)
       end
 
+      # Scans only `#files` via `#inner.scan_files`.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -252,6 +263,7 @@ module QueryFlow
     class ShardedColdTable
       include SplitFilterableTable
 
+      # Output Arrow schema shared by all sharded cold file batches.
       getter schema : Arrow::Schema
 
       # Mapping from logical cold file path to the `Arrow::RecordBatch`es stored for that file.
@@ -267,6 +279,7 @@ module QueryFlow
       )
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -327,10 +340,15 @@ module QueryFlow
 
     # Execution mode for `DoAction("execute_stage")` on a distributed worker.
     enum StageMode : Int32
-      Normal            = 0
-      PartialAggregate  = 1
-      FinalAggregate    = 2
-      PartitionedJoin   = 3
+      # Standard SQL or Substrait logical plan execution.
+      Normal = 0
+      # Stage-1 `AggregateMode::Partial` hash aggregation emitting mergeable accumulator states.
+      PartialAggregate = 1
+      # Stage-2 `AggregateMode::Final` hash aggregation pulling upstream partial shuffle partitions.
+      FinalAggregate = 2
+      # Stage-2 hash-partitioned join pulling co-partitioned left and right upstream shuffle streams.
+      PartitionedJoin = 3
+      # Stage-2 hash-partitioned window execution pulling co-partitioned upstream shuffle streams.
       PartitionedWindow = 4
     end
 
@@ -655,11 +673,17 @@ module QueryFlow
     # stage on a worker node, tracked with a monotonic timestamp for TTL cleanup
     # and reader refcounting so spill files are cleaned up safely on eviction.
     private class ShuffleStage
+      # Arrow schema of batches buffered across all partitions of this stage.
       getter schema : Arrow::Schema
+      # Per-partition lists of in-memory `Arrow::RecordBatch`es awaiting `DoGet`.
       getter partitions : Array(Array(Arrow::RecordBatch))
+      # Per-partition lists of disk-spilled `SpillFile` handles when shuffle memory budget was exceeded.
       getter spill_files : Array(Array(SpillFile))
+      # Optional `DiskManager` owning cleanup of `#spill_files`.
       getter disk_manager : DiskManager?
+      # Monotonic creation timestamp of this stage.
       getter created_at : Time::Instant
+      # Monotonic timestamp of the most recent read access, used for TTL eviction.
       property last_accessed : Time::Instant
 
       @state_mutex = Sync::Mutex.new
@@ -667,6 +691,7 @@ module QueryFlow
       @release_requested = false
       @released = false
 
+      # Creates a `ShuffleStage` owning in-memory `partitions` and optional `spill_files`.
       def initialize(
         @schema : Arrow::Schema,
         @partitions : Array(Array(Arrow::RecordBatch)),
@@ -677,18 +702,22 @@ module QueryFlow
         @last_accessed = @created_at
       end
 
+      # Updates `#last_accessed` to the current monotonic instant.
       def touch : Nil
         @last_accessed = Time.instant
       end
 
+      # Returns `true` when elapsed time since `#last_accessed` meets or exceeds `ttl`.
       def expired?(ttl : Time::Span, now : Time::Instant = Time.instant) : Bool
         (now - @last_accessed) >= ttl
       end
 
+      # Returns `true` if any partition in this stage spilled batches to disk.
       def spilled? : Bool
         @spill_files.any? { |sf| !sf.empty? }
       end
 
+      # Increments the active spill-reader refcount, returning `false` if release has already begun.
       def retain_reader : Bool
         @state_mutex.synchronize do
           return false if @released || @release_requested
@@ -697,6 +726,7 @@ module QueryFlow
         end
       end
 
+      # Decrements the active spill-reader refcount and finalizes resources if deferred release was requested.
       def release_reader : Nil
         should_finalize = @state_mutex.synchronize do
           @active_readers -= 1 if @active_readers > 0
@@ -710,6 +740,7 @@ module QueryFlow
         finalize_resources if should_finalize
       end
 
+      # Marks this stage for release and immediately frees resources once no active readers remain.
       def release : Nil
         should_finalize = @state_mutex.synchronize do
           @release_requested = true
@@ -723,6 +754,7 @@ module QueryFlow
         finalize_resources if should_finalize
       end
 
+      # Releases all buffered in-memory batches and deletes any disk spill files.
       private def finalize_resources : Nil
         @partitions.each do |part|
           part.each(&.release)
@@ -828,6 +860,7 @@ module QueryFlow
         @shuffle_spill_files_count.get
       end
 
+      # Resolves a `FlightDescriptor` (SQL/Substrait command or table path) into `FlightInfo` with schema and endpoint ticket.
       def get_flight_info(descriptor : Arrow::Flight::FlightDescriptor) : Arrow::Flight::FlightInfo
         plan, ticket_bytes = case descriptor.type
                              when .cmd?
@@ -854,6 +887,7 @@ module QueryFlow
         Arrow::Flight::FlightInfo.new(schema_bytes, descriptor, [ep])
       end
 
+      # Lists `FlightInfo` descriptors for all non-broadcast tables registered in `#session`'s default schema.
       def list_flights(criteria : Arrow::Flight::Criteria) : Array(Arrow::Flight::FlightInfo)
         default_sch = @session.default_catalog.schema?(@session.default_schema_name)
         return [] of Arrow::Flight::FlightInfo unless default_sch
@@ -864,6 +898,7 @@ module QueryFlow
         end
       end
 
+      # Streams batches for a Flight `ticket` (supporting `files:`, `shuffle:`, `substrait:`, `sql:`, and `table:` prefixes).
       def do_get(ticket : Arrow::Flight::Ticket) : RecordBatchStream
         raw = ticket.ticket
 
@@ -898,6 +933,7 @@ module QueryFlow
         end
       end
 
+      # Registers uploaded Arrow batches into `#session` as an ingested or temporary broadcast table.
       def do_put(
         descriptor : Arrow::Flight::FlightDescriptor,
         schema : Arrow::Schema,
@@ -919,6 +955,7 @@ module QueryFlow
         Arrow::Flight::PutResult.new("rows=#{total_rows}".to_slice)
       end
 
+      # Dispatches custom worker actions (`health`, `execute_stage`, `clear_stage`, `clear_broadcast`).
       def do_action(action : Arrow::Flight::Action) : Array(Arrow::Flight::ActionResult)
         case action.type
         when "health"
@@ -977,6 +1014,7 @@ module QueryFlow
         @client_pool.close if @owns_pool
       end
 
+      # Handles `DoAction("execute_stage")`, running the stage plan, hash-repartitioning, spilling if needed, and buffering outputs.
       private def execute_stage_action(body : Bytes) : Array(Arrow::Flight::ActionResult)
         reap_expired_stages
         req = StageRequest.from_proto(body)
@@ -1056,6 +1094,7 @@ module QueryFlow
         [Arrow::Flight::ActionResult.new(Arrow::Flight::WireCodec.encode_schema(out_schema))]
       end
 
+      # Spills all non-empty in-memory partition `buckets` to disk via `dm` and releases their RAM buffers.
       private def spill_all_buckets!(
         buckets : Array(Array(Arrow::RecordBatch)),
         spill_buckets : Array(Array(SpillFile)),
@@ -1073,10 +1112,12 @@ module QueryFlow
         end
       end
 
+      # Executes the block with `assigned` bound in fiber-local `AssignedFilesContext`.
       private def exec_with_assigned(assigned : Array(String)?, &)
         AssignedFilesContext.with_files(assigned) { yield }
       end
 
+      # Rewrites `SplitFilterableTable` scans in `node` to bind directly to `files`.
       private def bind_assigned_files(node : LogicalPlan, files : Array(String)) : LogicalPlan
         if node.is_a?(Plan::TableScan)
           prov = node.provider
@@ -1092,6 +1133,7 @@ module QueryFlow
         node.with_new_children(new_kids)
       end
 
+      # Extracts the root `Plan::Aggregate` (and optional wrapping `Plan::Projection`) from `plan`.
       private def extract_aggregate_root(plan : LogicalPlan) : {Plan::Aggregate, Plan::Projection?}
         case plan
         when Plan::Aggregate
@@ -1107,6 +1149,7 @@ module QueryFlow
         end
       end
 
+      # Extracts the root `Plan::Join` (optionally wrapped in a `Plan::Projection`) from `plan`.
       private def extract_join_root(plan : LogicalPlan) : Plan::Join
         case plan
         when Plan::Join
@@ -1122,6 +1165,7 @@ module QueryFlow
         end
       end
 
+      # Extracts the root `Plan::Window` (optionally wrapped in a `Plan::Projection`) from `plan`.
       private def extract_window_root(plan : LogicalPlan) : Plan::Window
         case plan
         when Plan::Window
@@ -1137,6 +1181,7 @@ module QueryFlow
         end
       end
 
+      # Builds and starts the `RecordBatchStream` for `req` according to `req.stage_mode`.
       private def execute_stage_stream(req : StageRequest, plan : LogicalPlan) : RecordBatchStream
         cancel = Arrow::Flight::RequestContext.current.try(&.cancellation) || CancellationToken.new
         case req.stage_mode
@@ -1237,6 +1282,7 @@ module QueryFlow
         end
       end
 
+      # Constructs a `TaskContext` carrying session limits, spill config, and request `cancel` token.
       private def build_task_context(cancel : CancellationToken) : TaskContext
         TaskContext.new(
           @session.runtime_env,
@@ -1248,6 +1294,7 @@ module QueryFlow
         )
       end
 
+      # Extracts `authorization` and `x-tenant-id` headers from the active Flight `RequestContext` for upstream RPC forwarding.
       private def forward_auth_headers : Hash(String, String)?
         req_ctx = Arrow::Flight::RequestContext.current
         return nil unless req_ctx
@@ -1261,12 +1308,14 @@ module QueryFlow
         out.empty? ? nil : out
       end
 
+      # Handles `DoAction("clear_stage")`, removing and releasing buffered shuffle state for `stage_id`.
       private def clear_stage_action(stage_id : String) : Array(Arrow::Flight::ActionResult)
         removed = @shuffle_mutex.synchronize { @shuffle_stages.delete(stage_id) }
         removed.try(&.release)
         [Arrow::Flight::ActionResult.new("cleared".to_slice)]
       end
 
+      # Handles `DoAction("clear_broadcast")`, deregistering and releasing broadcast table `table_name`.
       private def clear_broadcast_action(table_name : String) : Array(Arrow::Flight::ActionResult)
         tbl = @shuffle_mutex.synchronize do
           @session.default_catalog.schema?(@session.default_schema_name).try(&.deregister_table(table_name))
@@ -1276,6 +1325,7 @@ module QueryFlow
         [Arrow::Flight::ActionResult.new("cleared".to_slice)]
       end
 
+      # Opens a `RecordBatchStream` for shuffle ticket `<stage_id>:<partition_id>` (in-memory or disk-spilled).
       private def stream_shuffle_partition(spec : String) : RecordBatchStream
         reap_expired_stages
         sep = spec.rindex(':') || raise Error.new("Malformed shuffle ticket #{spec.inspect}; expected <stage_id>:<partition_id>")
@@ -1313,6 +1363,7 @@ module QueryFlow
         end
       end
 
+      # Hash-repartitions `raw_batch` on `key_indices` across `num_partitions` output `buckets` and returns added byte size.
       private def hash_repartition_batch(
         raw_batch : Arrow::RecordBatch,
         key_indices : Array(Int32),
@@ -1375,6 +1426,7 @@ module QueryFlow
         added_bytes
       end
 
+      # Decodes raw or Base64-encoded Substrait Protobuf bytes into a `LogicalPlan`.
       private def decode_substrait_payload(payload : Bytes) : LogicalPlan
         begin
           Substrait.from_bytes(payload, @session)
@@ -1388,6 +1440,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` when `bytes` begins with the ASCII byte sequence `prefix`.
       private def has_prefix?(bytes : Bytes, prefix : String) : Bool
         ps = prefix.to_slice
         return false if bytes.size < ps.size
@@ -1396,6 +1449,7 @@ module QueryFlow
 
       # Streams retained shuffle batches and releases any unread batches on `#close`.
       private class ShufflePartitionStream < RecordBatchStream
+        # Output Arrow schema of the shuffle partition.
         getter schema : Arrow::Schema
 
         @batches : Array(Arrow::RecordBatch)
@@ -1403,9 +1457,11 @@ module QueryFlow
         @wm_sent = false
         @closed = false
 
+        # Creates a stream over retained shuffle `batches`.
         def initialize(@schema : Arrow::Schema, @batches : Array(Arrow::RecordBatch))
         end
 
+        # Returns the next buffered `Arrow::RecordBatch`, `Watermark::MAX`, or `EndOfStream`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
 
@@ -1424,6 +1480,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Releases any unread retained batches and closes the stream.
         def close : Nil
           return if @closed
           @closed = true
@@ -1438,6 +1495,7 @@ module QueryFlow
       # `DiskManager#open_spill_reader`) followed by any remaining in-memory tail
       # batches, releasing the reader refcount on `#close`.
       private class SpilledShufflePartitionStream < RecordBatchStream
+        # Output Arrow schema of the spilled shuffle partition.
         getter schema : Arrow::Schema
 
         @spills : Array(SpillFile)
@@ -1451,6 +1509,7 @@ module QueryFlow
         @wm_sent = false
         @closed = false
 
+        # Creates a stream reading `spills` from `disk` followed by in-memory `tail_batches`.
         def initialize(
           @schema : Arrow::Schema,
           @spills : Array(SpillFile),
@@ -1461,6 +1520,7 @@ module QueryFlow
         )
         end
 
+        # Streams the next spilled or tail `Arrow::RecordBatch`, `Watermark::MAX`, or `EndOfStream`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
 
@@ -1499,6 +1559,7 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Closes any open `SpillReader`, releases unread tail batches, and decrements the stage reader refcount.
         def close : Nil
           return if @closed
           @closed = true
@@ -1612,6 +1673,7 @@ module QueryFlow
         WorkerEndpoint.new(@worker_id, @server.host, @server.port, @role)
       end
 
+      # Spawns the background fiber that periodically evicts expired shuffle stages.
       private def start_reaper : Nil
         return if @reap_interval <= Time::Span::ZERO
         return if @reaper_running.swap(true)
@@ -1634,6 +1696,7 @@ module QueryFlow
         end
       end
 
+      # Signals the background shuffle-stage reaper fiber to stop and waits briefly for shutdown.
       private def stop_reaper : Nil
         was_running = @reaper_running.swap(false)
         @reaper_stop.close unless @reaper_stop.closed?
@@ -1923,16 +1986,24 @@ module QueryFlow
         @inputs.each { |c| c.describe(io, indent + 1) }
       end
 
+      # Tracks the current dense batch, evaluated sort key columns, and row cursor for one sorted input stream.
       private class StreamCursor
+        # Underlying pre-sorted `RecordBatchStream`.
         getter stream : RecordBatchStream
+        # Currently buffered dense `Arrow::RecordBatch`, or `nil` when not loaded.
         property batch : Arrow::RecordBatch? = nil
+        # Evaluated sort key `Arrow::ColumnArray`s for `#batch`.
         property key_cols : Array(Arrow::ColumnArray) = [] of Arrow::ColumnArray
+        # Current row index within `#batch`.
         property pos : Int32 = 0
+        # Whether `#stream` has reached `EndOfStream`.
         property exhausted : Bool = false
 
+        # Creates a `StreamCursor` wrapping `stream`.
         def initialize(@stream : RecordBatchStream)
         end
 
+        # Advances `#stream` to the next non-empty batch, evaluates sort `exprs`, and returns `false` on EOF.
         def load_next!(exprs : Array(Physical::PhysicalSortExpr), pool : Arrow::MemoryPool) : Bool
           release_current
           loop do
@@ -1966,6 +2037,7 @@ module QueryFlow
           end
         end
 
+        # Releases the currently loaded `#batch` and `#key_cols` buffers.
         def release_current : Nil
           @key_cols.each(&.release)
           @key_cols.clear
@@ -1974,13 +2046,16 @@ module QueryFlow
           @pos = 0
         end
 
+        # Releases buffered data and closes `#stream`.
         def close : Nil
           release_current
           @stream.close
         end
       end
 
+      # Binary min-heap `RecordBatchStream` merging `K` pre-sorted `StreamCursor`s into globally ordered batches.
       private class KWayMergeStream < RecordBatchStream
+        # Output Arrow schema shared by all merged streams.
         getter schema : Arrow::Schema
 
         @cursors : Array(StreamCursor)
@@ -1993,6 +2068,7 @@ module QueryFlow
         @wm_sent = false
         @closed = false
 
+        # Creates a `KWayMergeStream` merging `streams` ordered by `exprs`.
         def initialize(
           streams : Array(RecordBatchStream),
           @exprs : Array(Physical::PhysicalSortExpr),
@@ -2004,6 +2080,7 @@ module QueryFlow
           @cursors = streams.map { |s| StreamCursor.new(s) }
         end
 
+        # Emits the next globally sorted `Arrow::RecordBatch` (up to `@output_batch_size` rows), `Watermark::MAX`, or `EndOfStream`.
         def next_message : StreamMessage
           return EndOfStream.new if @closed
           @cancellation.check!
@@ -2088,6 +2165,7 @@ module QueryFlow
           end
         end
 
+        # Closes all underlying `StreamCursor`s and clears the min-heap.
         def close : Nil
           return if @closed
           @closed = true
@@ -2095,6 +2173,7 @@ module QueryFlow
           @heap.clear
         end
 
+        # Pushes `cursor_idx` into the binary min-heap and sifts up to maintain heap order.
         private def heap_push(cursor_idx : Int32) : Nil
           @heap << cursor_idx
           i = @heap.size - 1
@@ -2106,6 +2185,7 @@ module QueryFlow
           end
         end
 
+        # Pops and returns the smallest cursor index from the binary min-heap and sifts down.
         private def heap_pop : Int32
           top = @heap[0]
           last = @heap.pop
@@ -2131,6 +2211,7 @@ module QueryFlow
           top
         end
 
+        # Compares the current head rows of cursors `a_idx` and `b_idx` across all sort `@exprs`.
         private def compare_cursors(a_idx : Int32, b_idx : Int32) : Int32
           ca = @cursors[a_idx]
           cb = @cursors[b_idx]
@@ -2158,6 +2239,7 @@ module QueryFlow
           0
         end
 
+        # Compares two non-null Arrow column values at `(ca, ra)` and `(cb, rb)`.
         private def compare_non_null(
           ca : Arrow::ColumnArray,
           ra : Int32,
@@ -2221,6 +2303,7 @@ module QueryFlow
     class FlightExchangeTable
       include TableProvider
 
+      # Output Arrow schema of batches pulled from `#sources`.
       getter schema : Arrow::Schema
 
       # Remote `{WorkerEndpoint, Arrow::Flight::Ticket}` sources exposed by this table.
@@ -2241,6 +2324,7 @@ module QueryFlow
       )
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -2808,6 +2892,7 @@ module QueryFlow
         end
       end
 
+      # Dispatches `dist_plan` to the execution strategy matching `dist_plan.stage_kind`.
       private def execute_distributed_plan(
         dist_plan : DistributedPlan,
         target_workers : Array(WorkerEndpoint),
@@ -2926,6 +3011,7 @@ module QueryFlow
         end
       end
 
+      # Resolves the target scan workers and optional per-worker cold-file split assignments.
       private def select_scan_workers_and_splits(
         include_cold : Bool,
         cold_worker_count : Int32?,
@@ -2973,6 +3059,7 @@ module QueryFlow
         {combined, nil}
       end
 
+      # Resolves Stage-2 reduce workers for grouped `PartialFinalAggregate` when hash shuffle is enabled.
       private def resolve_reduce_workers(
         use_hash_shuffle : Bool,
         explicit : Array(WorkerEndpoint)?,
@@ -2983,6 +3070,7 @@ module QueryFlow
         resolve_shuffle_reducers(explicit)
       end
 
+      # Resolves candidate Stage-2 shuffle reduce workers from explicit overrides, `#reduce_endpoints`, or `#query_workers`.
       private def resolve_shuffle_reducers(explicit : Array(WorkerEndpoint)?) : Array(WorkerEndpoint)?
         if exp = explicit
           return exp.empty? ? nil : exp
@@ -2994,6 +3082,7 @@ module QueryFlow
         qws.size >= 2 ? qws : nil
       end
 
+      # Executes two-phase `Partial -> Final` aggregation (either coordinator-merged or hash-shuffled across reducers).
       private def execute_partial_final_aggregate(
         dist_plan : DistributedPlan,
         agg : Plan::Aggregate,
@@ -3569,6 +3658,7 @@ module QueryFlow
         end
       end
 
+      # Returns `true` if `node` is a unary chain of `Filter`/`Projection` over a leaf `TableScan` or `EmptyRelation`.
       private def simple_leaf_branch?(node : LogicalPlan) : Bool
         case node
         when Plan::TableScan, Plan::EmptyRelation
@@ -3580,6 +3670,7 @@ module QueryFlow
         end
       end
 
+      # Builds an `ExecutionPlan` for one input branch of a distributed `SetOp` or nested join fallback.
       private def build_branch_exec(
         branch : LogicalPlan,
         workers : Array(WorkerEndpoint),
@@ -3624,6 +3715,7 @@ module QueryFlow
         end
       end
 
+      # Collects Stage-2 reducer action results, recording warnings under `allow_partial` or raising the first error.
       private def collect_reducer_results(
         done : Channel({WorkerEndpoint, Exception?}),
         count : Int32,
@@ -3655,6 +3747,7 @@ module QueryFlow
         healthy
       end
 
+      # Ships `dist_plan.worker_plan` via Substrait to `workers`, pulls results via `FlightExchangeExec`, and runs Stage 2.
       private def execute_substrait_stage_and_merge(
         dist_plan : DistributedPlan,
         workers : Array(WorkerEndpoint),
@@ -3679,6 +3772,7 @@ module QueryFlow
         run_coordinator_post_plan(dist_plan, exchange, pool)
       end
 
+      # Evaluates a nested join fallback by executing each join branch recursively and joining on the coordinator.
       private def execute_nested_join_fallback(
         dist_plan : DistributedPlan,
         workers : Array(WorkerEndpoint),
@@ -3735,6 +3829,7 @@ module QueryFlow
         end
       end
 
+      # Builds `{WorkerEndpoint, Ticket}` pairs carrying the Substrait-encoded `plan` and any per-worker cold file splits.
       private def build_worker_substrait_sources(
         plan : LogicalPlan,
         workers : Array(WorkerEndpoint),
@@ -3749,6 +3844,7 @@ module QueryFlow
         end
       end
 
+      # Prepends a NUL-delimited `files:<json>` header to `inner` so the worker restricts cold scans to `files`.
       private def wrap_ticket_with_files(inner : Arrow::Flight::Ticket, files : Array(String)) : Arrow::Flight::Ticket
         prefix = "files:#{files.to_json}".to_slice
         io = IO::Memory.new(prefix.size + 1 + inner.ticket.size)
@@ -3758,6 +3854,7 @@ module QueryFlow
         Arrow::Flight::Ticket.new(io.to_slice)
       end
 
+      # Binds `stage_input_exec` into `dist_plan.coordinator_post_plan` and executes it on the coordinator.
       private def run_coordinator_post_plan(
         dist_plan : DistributedPlan,
         stage_input_exec : ExecutionPlan,
@@ -3767,6 +3864,7 @@ module QueryFlow
         execute_bound_coordinator_plan(bound_plan, pool)
       end
 
+      # Binds `stage_input_exec` below `dist_plan.post_stage_ancestors` and executes the remaining spine on the coordinator.
       private def run_coordinator_post_ancestors_plan(
         dist_plan : DistributedPlan,
         stage_input_exec : ExecutionPlan,
@@ -3776,6 +3874,7 @@ module QueryFlow
         execute_bound_coordinator_plan(bound_plan, pool)
       end
 
+      # Compiles and executes a coordinator-bound `LogicalPlan` to collect final `Arrow::RecordBatch`es.
       private def execute_bound_coordinator_plan(
         bound_plan : LogicalPlan,
         pool : Arrow::MemoryPool,
@@ -3791,6 +3890,7 @@ module QueryFlow
         phys.execute(0, ctx).collect_batches
       end
 
+      # Discovers table schemas from `workers` via `ListFlights` to construct a planning `Session`.
       private def build_schema_session(
         workers : Array(WorkerEndpoint),
         pool : Arrow::MemoryPool,
@@ -3817,6 +3917,7 @@ module QueryFlow
         raise last_err || Error.new("Could not discover table schemas from any distributed worker")
       end
 
+      # Merges coordinator default headers, tenant ID, bearer token, and per-call overrides.
       private def build_headers(
         tenant_id : String? = nil,
         headers : Hash(String, String)? = nil,
@@ -3834,6 +3935,7 @@ module QueryFlow
         merged
       end
 
+      # Encodes `plan` as a `"substrait:<protobuf_bytes>"` Arrow Flight `Ticket`.
       private def make_substrait_ticket(plan : LogicalPlan) : Arrow::Flight::Ticket
         substrait_bytes = Substrait.to_bytes(plan)
         ticket_io = IO::Memory.new(10 + substrait_bytes.size)
@@ -3842,10 +3944,12 @@ module QueryFlow
         Arrow::Flight::Ticket.new(ticket_io.to_slice)
       end
 
+      # Allocates a monotonically increasing unique stage identifier (`"stage-1"`, `"stage-2"`, ...).
       private def next_stage_id : String
         "stage-#{@stage_counter.add(1) + 1}"
       end
 
+      # Queries `GetFlightInfo` on `endpoint` to decode the output `Arrow::Schema` for `descriptor`.
       private def probe_schema(
         endpoint : WorkerEndpoint,
         descriptor : Arrow::Flight::FlightDescriptor,
@@ -3872,6 +3976,7 @@ module QueryFlow
         end
       end
 
+      # Executes a Flight `DoAction` RPC against `ep` with up to `@max_retries` retries on transient errors.
       private def execute_action_with_retry(
         ep : WorkerEndpoint,
         action : Arrow::Flight::Action,
@@ -3891,6 +3996,7 @@ module QueryFlow
         end
       end
 
+      # Dispatches `DoAction("execute_stage")` in parallel across `workers` and returns `{stage_schema, healthy_workers}`.
       private def dispatch_stage(
         req : StageRequest,
         workers : Array(WorkerEndpoint),
@@ -3964,6 +4070,7 @@ module QueryFlow
         end
       end
 
+      # Sends best-effort `DoAction("clear_stage")` in parallel to release shuffle buffers on `workers`.
       private def clear_stage_on_workers(
         stage_id : String,
         workers : Array(WorkerEndpoint),
@@ -3989,6 +4096,7 @@ module QueryFlow
         wg.wait
       end
 
+      # Sends best-effort `DoAction("clear_broadcast")` in parallel to deregister `table_name` on `workers`.
       private def clear_broadcast_on_workers(
         table_name : String,
         workers : Array(WorkerEndpoint),
@@ -4013,6 +4121,7 @@ module QueryFlow
         wg.wait
       end
 
+      # Executes `exchange` partition `0` and collects all emitted `Arrow::RecordBatch`es.
       private def collect_exchange(exchange : FlightExchangeExec, pool : Arrow::MemoryPool) : Array(Arrow::RecordBatch)
         ctx = TaskContext.new(RuntimeEnv.new(memory_pool: pool, execution_context: @execution_context))
         exchange.execute(0, ctx).collect_batches

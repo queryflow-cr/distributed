@@ -139,10 +139,12 @@ module QueryFlow
           @time_column == other.time_column
       end
 
+      # Returns the precomputed 64-bit hash value used for fast equality short-circuiting.
       protected def cached_hash_value : UInt64
         @cached_hash
       end
 
+      # Feeds the precomputed 64-bit hash into `hasher`.
       def hash(hasher)
         @cached_hash.hash(hasher)
       end
@@ -170,14 +172,22 @@ module QueryFlow
       # Default age horizon before a time bucket is considered immutable and cacheable (5 minutes).
       DEFAULT_CACHE_SAFETY_LAG = 5.minutes
 
+      # Intrusive doubly-linked LRU cache node owning retained `Arrow::RecordBatch`es.
       private class CacheEntry
+        # Composite cache key identifying this entry.
         getter key : QueryCacheKey
+        # Arrow schema of the cached `#batches`.
         getter schema : Arrow::Schema
+        # Retained off-GC `Arrow::RecordBatch`es owned by this cache entry.
         getter batches : Array(Arrow::RecordBatch)
+        # Estimated byte size accounted against `QueryResultCache#max_bytes`.
         getter byte_size : Int64
+        # Previous (less-recently used) node in the intrusive LRU list.
         property prev : CacheEntry? = nil
+        # Next (more-recently used) node in the intrusive LRU list.
         property next : CacheEntry? = nil
 
+        # Creates a `CacheEntry` storing retained `batches` with estimated `byte_size`.
         def initialize(
           @key : QueryCacheKey,
           @schema : Arrow::Schema,
@@ -186,6 +196,7 @@ module QueryFlow
         )
         end
 
+        # Releases all retained off-GC `Arrow::RecordBatch`es held by this entry.
         def release : Nil
           @batches.each(&.release)
           @batches.clear
@@ -385,6 +396,7 @@ module QueryFlow
         clear
       end
 
+      # Appends `entry` at the MRU tail of the intrusive doubly-linked list (caller holds `@mutex`).
       private def append_tail_locked(entry : CacheEntry) : Nil
         entry.prev = @lru_tail
         entry.next = nil
@@ -396,6 +408,7 @@ module QueryFlow
         @lru_tail = entry
       end
 
+      # Unlinks `entry` from the intrusive doubly-linked list in O(1) (caller holds `@mutex`).
       private def unlink_locked(entry : CacheEntry) : Nil
         prev_e = entry.prev
         next_e = entry.next
@@ -413,6 +426,7 @@ module QueryFlow
         entry.next = nil
       end
 
+      # Promotes `entry` to the MRU tail of the LRU list in O(1) (caller holds `@mutex`).
       private def move_to_tail_locked(entry : CacheEntry) : Nil
         return if entry.same?(@lru_tail)
         unlink_locked(entry)
@@ -577,6 +591,8 @@ module QueryFlow
         end
       end
 
+      # Locates the byte span `{start, end}` of the first top-level (depth 0, outside quotes)
+      # SQL clause matching `pattern`, or `nil` if absent.
       private def self.find_top_level_clause(sql : String, pattern : Regex) : {Int32, Int32}?
         depth = 0
         in_single = false
@@ -854,6 +870,9 @@ module QueryFlow
         )
       end
 
+      # Merges collected sub-window `sub_batches` according to `dist_plan.stage_kind`
+      # (running Final aggregation or global Sort/Limit/Distinct when required) and
+      # releases consumed intermediate batches.
       private def merge_subwindow_batches(
         dist_plan : DistributedPlan,
         sub_schema : Arrow::Schema?,
@@ -889,6 +908,7 @@ module QueryFlow
         end
       end
 
+      # Compiles and executes a coordinator-bound merge `LogicalPlan` to collect final batches.
       private def run_merge_plan(bound_plan : LogicalPlan, pool : Arrow::MemoryPool) : Array(Arrow::RecordBatch)
         runtime = RuntimeEnv.new(memory_pool: pool, execution_context: @coordinator.execution_context)
         sess = Session.new(runtime)
@@ -901,6 +921,7 @@ module QueryFlow
         phys.execute(0, ctx).collect_batches
       end
 
+      # Discovers table schemas from available workers via `ListFlights` to build a planning `Session`.
       private def discover_session(
         pool : Arrow::MemoryPool,
         tenant_id : String,
